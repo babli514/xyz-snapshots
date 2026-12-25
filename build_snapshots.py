@@ -81,8 +81,8 @@ def pick_seao_files(resources: list[dict[str, Any]], months: int) -> list[dict[s
         url = str(res.get("url") or "")
         match = MONTHLY_RE.search(url) or MONTHLY_RE.search(str(res.get("name") or ""))
         if match and url:
-            found[match.group(2)] = {
-                "month": match.group(2)[:6],
+            found[match.group(1)] = {
+                "month": match.group(1)[:6],
                 "start": match.group(1),
                 "end": match.group(2),
                 "url": url,
