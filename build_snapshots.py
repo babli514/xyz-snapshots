@@ -43,7 +43,8 @@ MONTHLY_RE = re.compile(r"mensuel_(\d{8})_(\d{8})\.json", re.IGNORECASE)
 
 SCHEMA = 1
 PARSER = 2
-WINDOW_PARSER = 1
+SEAO_MONTH_PARSER = 3
+WINDOW_PARSER = 2
 WINDOW_SIZES = (3, 6, 12, 24, 36)
 SEAO_MONTHS = 36
 RECENT_AWARDS = 5
@@ -125,10 +126,7 @@ def parse_seao_file(path: Path) -> dict[str, dict[str, Any]]:
             return 0.0
 
     def _profile(neq: str) -> dict[str, Any]:
-        return index.setdefault(neq, {
-            "bids": 0, "contracts_won": 0, "total_awarded_cad": 0.0,
-            "last_award_date": "", "buyers": {}, "recent_contracts": [],
-        })
+        return index.setdefault(neq, {"bids": [], "awards": []})
 
     with path.open("rb") as fh:
         for rel in ijson.items(fh, "releases.item", use_float=True):
@@ -158,7 +156,7 @@ def parse_seao_file(path: Path) -> dict[str, dict[str, Any]]:
                 if key in seen:
                     continue
                 seen.add(key)
-                _profile(neq)["bids"] += 1
+                _profile(neq)["bids"].append(ocid)
 
             for award in rel.get("awards") or []:
                 amount = _amount(award.get("value"))
@@ -171,23 +169,9 @@ def parse_seao_file(path: Path) -> dict[str, dict[str, Any]]:
                     if key in seen:
                         continue
                     seen.add(key)
-                    prof = _profile(neq)
-                    prof["contracts_won"] += 1
-                    prof["total_awarded_cad"] += amount
-                    if date > prof["last_award_date"]:
-                        prof["last_award_date"] = date
-                    if buyer:
-                        prof["buyers"][buyer] = prof["buyers"].get(buyer, 0) + 1
-                    prof["recent_contracts"].append({
-                        "ocid": ocid, "date": date, "amount_cad": amount,
-                        "buyer": buyer, "title": title, "method": method,
-                    })
-
-    for prof in index.values():
-        prof["total_awarded_cad"] = round(prof["total_awarded_cad"], 2)
-        prof["recent_contracts"] = sorted(
-            prof["recent_contracts"], key=lambda c: c["date"], reverse=True
-        )[:RECENT_AWARDS]
+                    _profile(neq)["awards"].append(
+                        [ocid, award.get("id"), amount, date, buyer, title, method]
+                    )
     return index
 
 
@@ -481,7 +465,7 @@ def build_seao(
         if (
             prev
             and prev.get("asset")
-            and prev.get("parser") == PARSER
+            and prev.get("parser") == SEAO_MONTH_PARSER
             and (prev.get("size") or 0) > 0
             and prev.get("source_url") == item["url"]
             and prev.get("start") == item["start"]
@@ -507,7 +491,7 @@ def build_seao(
             "size": (out / asset).stat().st_size,
             "built_at": now_iso(),
             "source_url": item["url"],
-            "parser": PARSER,
+            "parser": SEAO_MONTH_PARSER,
         })
         parsed[month] = index
         rebuilt += 1
@@ -526,35 +510,59 @@ def read_gz_json(path: Path) -> Any:
         return json.load(fh)
 
 
+def _add_seao_index(merged: dict[str, dict[str, Any]], index: dict[str, dict[str, Any]]) -> None:
+    """Fold one monthly SEAO index into the merge accumulator, counting each award and bid once."""
+    for neq, prof in index.items():
+        cur = merged.get(neq)
+        if cur is None:
+            cur = merged[neq] = {
+                "bids": set(),
+                "awards": set(),
+                "contracts_won": 0,
+                "total_awarded_cad": 0.0,
+                "last_award_date": "",
+                "buyers": {},
+                "recent_contracts": [],
+            }
+        cur["bids"].update(prof.get("bids") or [])
+        for ocid, award_id, amount, date, buyer, title, method in prof.get("awards") or []:
+            key = (ocid, award_id)
+            if key in cur["awards"]:
+                continue
+            cur["awards"].add(key)
+            cur["contracts_won"] += 1
+            cur["total_awarded_cad"] += amount
+            if date > cur["last_award_date"]:
+                cur["last_award_date"] = date
+            if buyer:
+                cur["buyers"][buyer] = cur["buyers"].get(buyer, 0) + 1
+            cur["recent_contracts"].append({
+                "ocid": ocid, "date": date, "amount_cad": amount,
+                "buyer": buyer, "title": title, "method": method,
+            })
+            cur["recent_contracts"] = sorted(
+                cur["recent_contracts"], key=lambda c: c["date"], reverse=True
+            )[:RECENT_AWARDS]
+
+
+def _seao_profiles(merged: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Raw per-supplier profiles (bids count, buyers dict, recent_contracts list)."""
+    for cur in merged.values():
+        cur["bids"] = len(cur["bids"])
+        cur.pop("awards")
+    return merged
+
+
 def merge_seao_indexes(indexes: list[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
-    """Sum per-month SEAO profiles (raw shape: buyers dict, recent_contracts list).
+    """Merge monthly SEAO indexes, counting each award and bid once per supplier.
 
     Copied verbatim from the Actor's src/enrichment.py (_merge_seao_indexes) so the
     pre-merged windows are identical to what the Actor builds from the monthly assets.
     """
     merged: dict[str, dict[str, Any]] = {}
     for index in indexes:
-        for neq, prof in index.items():
-            cur = merged.get(neq)
-            if cur is None:
-                merged[neq] = {
-                    "bids": int(prof.get("bids") or 0),
-                    "contracts_won": int(prof.get("contracts_won") or 0),
-                    "total_awarded_cad": float(prof.get("total_awarded_cad") or 0.0),
-                    "last_award_date": str(prof.get("last_award_date") or ""),
-                    "buyers": dict(prof.get("buyers") or {}),
-                    "recent_contracts": list(prof.get("recent_contracts") or []),
-                }
-                continue
-            cur["bids"] += int(prof.get("bids") or 0)
-            cur["contracts_won"] += int(prof.get("contracts_won") or 0)
-            cur["total_awarded_cad"] += float(prof.get("total_awarded_cad") or 0.0)
-            if str(prof.get("last_award_date") or "") > cur["last_award_date"]:
-                cur["last_award_date"] = str(prof.get("last_award_date") or "")
-            for buyer, count in (prof.get("buyers") or {}).items():
-                cur["buyers"][buyer] = cur["buyers"].get(buyer, 0) + int(count or 0)
-            cur["recent_contracts"].extend(prof.get("recent_contracts") or [])
-    return merged
+        _add_seao_index(merged, index)
+    return _seao_profiles(merged)
 
 
 def finalize_seao(index: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
