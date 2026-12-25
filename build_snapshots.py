@@ -7,6 +7,7 @@ by the Actor from https://github.com/babli514/xyz-snapshots/releases/latest/down
 Assets:
   manifest.json          schema, per-section built_at, checksums and asset names
   rbq.zip                the RBQ active-license extract (rebuilt every run)
+  rbq-licences.json.gz   pre-parsed, grouped RBQ licences (same parser as the Actor)
   seao-YYYYMM.json.gz    per-month SEAO supplier aggregates (rebuilt only when a new month appears)
   seao-window-Nm.json.gz pre-merged, finalized SEAO profiles for the last N months (N = 3, 6, 12, 24, 36)
   rena.json.gz           RENA index (rebuilt only when the source file changes)
@@ -14,14 +15,19 @@ Assets:
 from __future__ import annotations
 
 import argparse
+import codecs
+import csv
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
+import unicodedata
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, Callable, Iterator
 
 import httpx
 import ijson
@@ -212,16 +218,244 @@ def parse_rena_json(path: Path) -> dict[str, list[dict[str, str]]]:
     return index
 
 
-def build_rbq(client: httpx.Client, out: Path) -> dict[str, Any]:
+# --- RBQ parse-all: copied verbatim from the Actor's src/utils.py and src/main.py ---
+# The parsed asset must be identical to what the Actor builds locally from rbq.zip.
+csv.field_size_limit(10_000_000)
+
+
+def fold(text: Any) -> str:
+    """Lowercase, strip accents, normalize apostrophes and whitespace."""
+    s = str(text or "").replace("\u2019", "'").replace("\ufeff", "")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def digits(text: Any) -> str:
+    return re.sub(r"\D", "", str(text or ""))
+
+
+def _detect_encoding(sample: bytes) -> str:
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
+        return "utf-8-sig"
+    except UnicodeDecodeError:
+        return "cp1252"
+
+
+def _sniff_delimiter(sample_text: str) -> str:
+    try:
+        return csv.Sniffer().sniff(sample_text, delimiters=",;|\t").delimiter
+    except csv.Error:
+        return ","
+
+
+def _iter_csv_stream(open_fn: Callable[[], IO[bytes]]) -> Iterator[dict[str, str]]:
+    with open_fn() as raw:
+        sample = raw.read(65536)
+    encoding = _detect_encoding(sample)
+    delimiter = _sniff_delimiter(sample.decode(encoding, errors="ignore"))
+    folded: dict[str, str] = {}
+    with open_fn() as raw, io.TextIOWrapper(raw, encoding=encoding, errors="replace", newline="") as text:
+        for row in csv.DictReader(text, delimiter=delimiter):
+            out: dict[str, str] = {}
+            for k, v in row.items():
+                if k and isinstance(v, (str, type(None))):
+                    key = folded.get(k)
+                    if key is None:
+                        key = folded[k] = fold(k)
+                    out[key] = (v or "").strip()
+            yield out
+
+
+def iter_csv_rows(path: Path) -> Iterator[dict[str, str]]:
+    """Yield rows with folded (accent-free, lowercase) column names from a CSV or a zipped CSV."""
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            members = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not members:
+                raise ValueError(f"No CSV inside {path.name}: {zf.namelist()[:10]}")
+            yield from _iter_csv_stream(lambda: zf.open(members[0]))
+    else:
+        yield from _iter_csv_stream(lambda: path.open("rb"))
+
+
+POSTAL_RE = re.compile(r"\b([A-Z]\d[A-Z])\s?(\d[A-Z]\d)\b")
+
+
+def parse_amount(text: str) -> float | None:
+    cleaned = re.sub(r"[\s\u00a0$]", "", text or "").replace(",", ".")
+    try:
+        return float(cleaned) if cleaned else None
+    except ValueError:
+        return None
+
+
+def parse_int(text: str) -> int | None:
+    d = digits(text)
+    return int(d) if d else None
+
+
+def new_license(row: dict[str, str]) -> dict[str, Any]:
+    address = row.get("adresse", "")
+    postal = POSTAL_RE.findall(address.upper())
+    region = row.get("code de region administrative", "")
+    return {
+        "license_number": row.get("numero de licence", ""),
+        "neq": digits(row.get("neq")),
+        "company_name": row.get("nom de l'intervenant", ""),
+        "other_names": set(),
+        "legal_status": row.get("statut juridique", ""),
+        "license_status": row.get("statut de la licence", ""),
+        "license_type": row.get("type de licence", ""),
+        "issue_date": row.get("date de delivrance", ""),
+        "annual_payment_date": row.get("date du paiement annuel", ""),
+        "categories": set(),
+        "subclasses": set(),
+        "authorized_subclass_count": parse_int(row.get("nombre de sous-categorie autorisees", "")),
+        "restriction": row.get("restriction", ""),
+        "restriction_start": row.get("date de debut de la restriction", ""),
+        "restriction_end": row.get("date de fin de la restriction", ""),
+        "bond_provider": row.get("association ou compagnie fournissant le cautionnement", ""),
+        "bond_amount_cad": parse_amount(row.get("montant de la caution", "")),
+        "issuing_body": row.get("mandataire", ""),
+        "email": row.get("courriel", ""),
+        "phone": digits(row.get("numero de telephone")),
+        "address": address,
+        "postal_code": f"{postal[-1][0]} {postal[-1][1]}" if postal else "",
+        "municipality": row.get("municipalite", ""),
+        "region_code": region.zfill(2) if region.isdigit() else region,
+        "region_name": row.get("region administrative", ""),
+    }
+
+
+RBQ_BASE_FIELDS = (
+    "license_number",
+    "neq",
+    "company_name",
+    "legal_status",
+    "license_status",
+    "license_type",
+    "issue_date",
+    "annual_payment_date",
+    "authorized_subclass_count",
+    "restriction",
+    "restriction_start",
+    "restriction_end",
+    "bond_provider",
+    "bond_amount_cad",
+    "issuing_body",
+    "email",
+    "phone",
+    "address",
+    "postal_code",
+    "municipality",
+    "region_code",
+    "region_name",
+)
+RBQ_PARSED_PARSER = 1
+RBQ_PARSED_ASSET = "rbq-licences.json.gz"
+
+
+def parse_rbq_all(path: Path) -> dict[str, Any]:
+    """Parse the whole file into grouped licence records, before any per-run filters."""
+    licenses: list[list[list[Any]]] = []
+    by_number: dict[str, list[list[Any]]] = {}
+    all_neqs: set[str] = set()
+    checked = False
+    for row in iter_csv_rows(path):
+        if not checked:
+            if "numero de licence" not in row:
+                raise RuntimeError(f"Unexpected RBQ columns: {sorted(row)[:30]}")
+            checked = True
+        number = row.get("numero de licence", "")
+        if not number:
+            continue
+        neq = digits(row.get("neq"))
+        if neq:
+            all_neqs.add(neq)
+        status = row.get("statut de la licence", "")
+        region = row.get("code de region administrative", "")
+        groups = by_number.get(number)
+        if groups is None:
+            groups = by_number[number] = []
+            licenses.append(groups)
+        group = None
+        for candidate in groups:
+            if candidate[0] == status and candidate[1] == region:
+                group = candidate
+                break
+        if group is None:
+            lic = new_license(row)
+            base = [lic[field] for field in RBQ_BASE_FIELDS]
+            group = [status, region, base, [], [], []]
+            groups.append(group)
+        for index, column in ((3, "sous-categories"), (4, "categorie"), (5, "autre nom")):
+            value = row.get(column, "")
+            if value:
+                group[index].append(value)
+    for groups in licenses:
+        for group in groups:
+            group[3] = sorted(set(group[3]))
+            group[4] = sorted(set(group[4]))
+            group[5] = sorted(set(group[5]))
+    return {
+        "parser": RBQ_PARSED_PARSER,
+        "total_licenses": len(licenses),
+        "neqs": sorted(all_neqs),
+        "fields": list(RBQ_BASE_FIELDS),
+        "licenses": licenses,
+    }
+# --- end of verbatim RBQ parse-all copy ---
+
+
+def build_rbq(client: httpx.Client, out: Path, previous: dict[str, Any]) -> dict[str, Any]:
     path = out / "rbq.zip"
     download_to_file(client, RBQ_CSV_ZIP_URL, path)
-    return {
+    sha = sha256_file(path)
+    entry: dict[str, Any] = {
         "built_at": now_iso(),
         "asset": "rbq.zip",
-        "sha256": sha256_file(path),
+        "sha256": sha,
         "size": path.stat().st_size,
         "source_url": RBQ_CSV_ZIP_URL,
     }
+    prev = previous.get("rbq") if isinstance(previous, dict) else None
+    if (
+        isinstance(prev, dict)
+        and prev.get("sha256") == sha
+        and prev.get("parsed_asset") == RBQ_PARSED_ASSET
+        and prev.get("parsed_parser") == RBQ_PARSED_PARSER
+        and prev.get("parsed_sha256")
+        and (prev.get("parsed_size") or 0) > 0
+    ):
+        entry.update({
+            "parsed_asset": prev["parsed_asset"],
+            "parsed_sha256": prev["parsed_sha256"],
+            "parsed_size": prev["parsed_size"],
+            "parsed_parser": prev["parsed_parser"],
+            "parsed_source_sha256": prev.get("parsed_source_sha256", sha),
+            "parsed_built_at": prev.get("parsed_built_at") or prev.get("built_at") or now_iso(),
+        })
+        print(f"  {RBQ_PARSED_ASSET} unchanged (zip sha matches previous manifest)")
+        return entry
+
+    parsed = parse_rbq_all(path)
+    parsed_path = out / RBQ_PARSED_ASSET
+    write_gz_json(parsed, parsed_path)
+    entry.update({
+        "parsed_asset": RBQ_PARSED_ASSET,
+        "parsed_sha256": sha256_file(parsed_path),
+        "parsed_size": parsed_path.stat().st_size,
+        "parsed_parser": RBQ_PARSED_PARSER,
+        "parsed_source_sha256": sha,
+        "parsed_built_at": now_iso(),
+    })
+    print(
+        f"  {RBQ_PARSED_ASSET} {parsed_path.stat().st_size / 1e6:.1f} MB "
+        f"({parsed['total_licenses']:,} licences)"
+    )
+    return entry
 
 
 def build_seao(
@@ -494,7 +728,7 @@ def main() -> int:
     timeout = httpx.Timeout(300.0, connect=30.0)
     with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
         print("RBQ...")
-        rbq = build_rbq(client, out)
+        rbq = build_rbq(client, out, previous)
         print(f"  rbq.zip {rbq['size'] / 1e6:.1f} MB")
 
         print("SEAO...")

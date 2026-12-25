@@ -63,7 +63,7 @@ jobs:
           gh release edit "$TAG" --latest --prerelease=false --draft=false
 
           # Remove assets that the new manifest no longer references (e.g. a month that left the window)
-          KEEP=$(jq -r '["manifest.json", .rbq.asset, .rena.asset] + [.seao.months[].asset] + [(.seao.windows // [])[].asset] | .[]' dist/manifest.json | sort -u)
+          KEEP=$(jq -r '["manifest.json", .rbq.asset, (.rbq.parsed_asset // empty), .rena.asset] + [.seao.months[].asset] + [(.seao.windows // [])[].asset] | .[]' dist/manifest.json | sort -u)
           gh release view "$TAG" --json assets -q '.assets[].name' | while read -r name; do
             if ! echo "$KEEP" | grep -qx "$name"; then
               echo "Removing stale asset: $name"
