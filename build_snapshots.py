@@ -34,6 +34,7 @@ RENA_PACKAGE_ID = "registre-des-entreprises-non-admissibles-aux-contrats-publics
 MONTHLY_RE = re.compile(r"mensuel_(\d{8})_(\d{8})\.json", re.IGNORECASE)
 
 SCHEMA = 1
+PARSER = 2
 SEAO_MONTHS = 36
 RECENT_AWARDS = 5
 USER_AGENT = "xyz-snapshots/1.0 (Apify Actor snapshot builder)"
@@ -97,6 +98,13 @@ def parse_seao_file(path: Path) -> dict[str, dict[str, Any]]:
     def _digits(value: Any) -> str:
         return "".join(ch for ch in str(value or "") if ch.isdigit())
 
+    def _detail_neq(details: Any) -> str:
+        # Older monthly files use "NEQ", newer ones "neq".
+        for key, value in (details or {}).items():
+            if str(key).lower() == "neq":
+                return _digits(value)
+        return ""
+
     def _amount(value: Any) -> float:
         try:
             return float((value or {}).get("amount") or (value or {}).get("totalAmount") or 0)
@@ -118,7 +126,7 @@ def parse_seao_file(path: Path) -> dict[str, dict[str, Any]]:
                 roles = party.get("roles") or []
                 if "supplier" not in roles and "tenderer" not in roles:
                     continue
-                neq = _digits((party.get("details") or {}).get("neq"))
+                neq = _detail_neq(party.get("details"))
                 if len(neq) != 10 and str(party.get("id", "")).startswith("FO-"):
                     neq = _digits(party["id"])
                 if len(neq) == 10:
@@ -231,6 +239,8 @@ def build_seao(
         if (
             prev
             and prev.get("asset")
+            and prev.get("parser") == PARSER
+            and (prev.get("size") or 0) > 0
             and prev.get("source_url") == item["url"]
             and prev.get("start") == item["start"]
             and prev.get("end") == item["end"]
@@ -255,6 +265,7 @@ def build_seao(
             "size": (out / asset).stat().st_size,
             "built_at": now_iso(),
             "source_url": item["url"],
+            "parser": PARSER,
         })
         rebuilt += 1
         print(f"  SEAO {month}: {len(index):,} suppliers")
@@ -284,6 +295,8 @@ def build_rena(client: httpx.Client, out: Path, previous: dict[str, Any]) -> tup
     if (
         isinstance(prev, dict)
         and prev.get("asset")
+        and prev.get("parser") == PARSER
+        and (prev.get("size") or 0) > 0
         and prev.get("source_url") == url
         and prev.get("source_modified") == modified
     ):
@@ -305,6 +318,7 @@ def build_rena(client: httpx.Client, out: Path, previous: dict[str, Any]) -> tup
         "source_url": url,
         "source_modified": modified,
         "count": len(index),
+        "parser": PARSER,
     }, True
 
 
