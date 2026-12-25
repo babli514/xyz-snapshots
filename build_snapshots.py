@@ -8,6 +8,7 @@ Assets:
   manifest.json          schema, per-section built_at, checksums and asset names
   rbq.zip                the RBQ active-license extract (rebuilt every run)
   seao-YYYYMM.json.gz    per-month SEAO supplier aggregates (rebuilt only when a new month appears)
+  seao-window-Nm.json.gz pre-merged, finalized SEAO profiles for the last N months (N = 3, 6, 12, 24, 36)
   rena.json.gz           RENA index (rebuilt only when the source file changes)
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,9 +37,14 @@ MONTHLY_RE = re.compile(r"mensuel_(\d{8})_(\d{8})\.json", re.IGNORECASE)
 
 SCHEMA = 1
 PARSER = 2
+WINDOW_PARSER = 1
+WINDOW_SIZES = (3, 6, 12, 24, 36)
 SEAO_MONTHS = 36
 RECENT_AWARDS = 5
 USER_AGENT = "xyz-snapshots/1.0 (Apify Actor snapshot builder)"
+RELEASE_BASE = os.environ.get(
+    "SNAPSHOT_RELEASE_BASE", "https://github.com/babli514/xyz-snapshots/releases/latest/download"
+).strip().rstrip("/")
 
 
 def now_iso() -> str:
@@ -219,7 +226,7 @@ def build_rbq(client: httpx.Client, out: Path) -> dict[str, Any]:
 
 def build_seao(
     client: httpx.Client, out: Path, previous: dict[str, Any], months: int = SEAO_MONTHS
-) -> tuple[dict[str, Any], int]:
+) -> tuple[dict[str, Any], int, dict[str, dict[str, Any]]]:
     files = pick_seao_files(package_resources(client, SEAO_PACKAGE_ID), months)
     if not files:
         raise RuntimeError("No monthly SEAO files found in the package.")
@@ -232,6 +239,7 @@ def build_seao(
                 prev_months[str(entry["month"])] = entry
 
     entries: list[dict[str, Any]] = []
+    parsed: dict[str, dict[str, Any]] = {}
     rebuilt = 0
     for item in files:
         month = item["month"]
@@ -267,6 +275,7 @@ def build_seao(
             "source_url": item["url"],
             "parser": PARSER,
         })
+        parsed[month] = index
         rebuilt += 1
         print(f"  SEAO {month}: {len(index):,} suppliers")
 
@@ -275,7 +284,151 @@ def build_seao(
         "built_at": now_iso(),
         "period": f"{entries[-1]['start']}-{entries[0]['end']}",
         "months": entries,
-    }, rebuilt
+    }, rebuilt, parsed
+
+
+def read_gz_json(path: Path) -> Any:
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def merge_seao_indexes(indexes: list[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Sum per-month SEAO profiles (raw shape: buyers dict, recent_contracts list).
+
+    Copied verbatim from the Actor's src/enrichment.py (_merge_seao_indexes) so the
+    pre-merged windows are identical to what the Actor builds from the monthly assets.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    for index in indexes:
+        for neq, prof in index.items():
+            cur = merged.get(neq)
+            if cur is None:
+                merged[neq] = {
+                    "bids": int(prof.get("bids") or 0),
+                    "contracts_won": int(prof.get("contracts_won") or 0),
+                    "total_awarded_cad": float(prof.get("total_awarded_cad") or 0.0),
+                    "last_award_date": str(prof.get("last_award_date") or ""),
+                    "buyers": dict(prof.get("buyers") or {}),
+                    "recent_contracts": list(prof.get("recent_contracts") or []),
+                }
+                continue
+            cur["bids"] += int(prof.get("bids") or 0)
+            cur["contracts_won"] += int(prof.get("contracts_won") or 0)
+            cur["total_awarded_cad"] += float(prof.get("total_awarded_cad") or 0.0)
+            if str(prof.get("last_award_date") or "") > cur["last_award_date"]:
+                cur["last_award_date"] = str(prof.get("last_award_date") or "")
+            for buyer, count in (prof.get("buyers") or {}).items():
+                cur["buyers"][buyer] = cur["buyers"].get(buyer, 0) + int(count or 0)
+            cur["recent_contracts"].extend(prof.get("recent_contracts") or [])
+    return merged
+
+
+def finalize_seao(index: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Cleans up the profiles after all files are merged.
+
+    Copied verbatim from the Actor's src/enrichment.py (_finalize_seao).
+    """
+    for prof in index.values():
+        prof["total_awarded_cad"] = round(prof["total_awarded_cad"], 2)
+        prof["top_buyers"] = [b for b, _ in sorted(prof.pop("buyers").items(),
+                                                   key=lambda kv: -kv[1])[:5]]
+        prof["recent_contracts"] = sorted(prof["recent_contracts"],
+                                          key=lambda c: c["date"], reverse=True)[:5]
+    return index
+
+
+def _load_month_index(
+    client: httpx.Client,
+    out: Path,
+    entry: dict[str, Any],
+    parsed: dict[str, dict[str, Any]],
+    cache: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Month index from this run's parse, the local out folder, or the previous release."""
+    month = str(entry["month"])
+    if month in cache:
+        return cache[month]
+    if month in parsed:
+        cache[month] = parsed[month]
+        return cache[month]
+    asset = str(entry.get("asset") or "")
+    local = out / asset
+    if asset and local.exists() and sha256_file(local) == entry.get("sha256"):
+        index = read_gz_json(local)
+    else:
+        tmp = out / f".{asset}"
+        download_to_file(client, f"{RELEASE_BASE}/{asset}", tmp)
+        try:
+            if entry.get("sha256") and sha256_file(tmp) != entry["sha256"]:
+                raise RuntimeError(f"checksum mismatch for {asset}")
+            index = read_gz_json(tmp)
+        finally:
+            tmp.unlink(missing_ok=True)
+    cache[month] = index
+    return index
+
+
+def build_windows(
+    client: httpx.Client,
+    out: Path,
+    previous: dict[str, Any],
+    entries: list[dict[str, Any]],
+    parsed: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Pre-merged, finalized SEAO profiles for the last N months (most recent first)."""
+    prev_windows: dict[int, dict[str, Any]] = {}
+    prev_seao = previous.get("seao") if isinstance(previous, dict) else None
+    if isinstance(prev_seao, dict):
+        for win in prev_seao.get("windows") or []:
+            if isinstance(win, dict) and isinstance(win.get("months"), int):
+                prev_windows[win["months"]] = win
+
+    cache: dict[str, dict[str, Any]] = {}
+    windows: list[dict[str, Any]] = []
+    for size in WINDOW_SIZES:
+        if len(entries) < size:
+            continue
+        window_months = entries[:size]
+        month_list = [str(m["month"]) for m in window_months]
+        sig = hashlib.sha256(
+            "|".join(f"{m['month']}:{m.get('sha256')}" for m in window_months).encode()
+        ).hexdigest()
+        prev = prev_windows.get(size)
+        if (
+            prev
+            and prev.get("asset")
+            and prev.get("parser") == WINDOW_PARSER
+            and (prev.get("size") or 0) > 0
+            and prev.get("month_list") == month_list
+            and prev.get("months_sha256") == sig
+        ):
+            windows.append(prev)  # asset already in the release
+            continue
+
+        try:
+            indexes = [
+                _load_month_index(client, out, m, parsed, cache) for m in window_months
+            ]
+        except Exception as exc:
+            print(f"  WARNING: skipping SEAO window {size}m: {exc}")
+            continue
+        merged = finalize_seao(merge_seao_indexes(indexes))
+        asset = f"seao-window-{size}m.json.gz"
+        write_gz_json(merged, out / asset)
+        windows.append({
+            "months": size,
+            "period": f"{window_months[-1]['start']}-{window_months[0]['end']}",
+            "asset": asset,
+            "sha256": sha256_file(out / asset),
+            "size": (out / asset).stat().st_size,
+            "built_at": now_iso(),
+            "parser": WINDOW_PARSER,
+            "month_list": month_list,
+            "months_sha256": sig,
+            "suppliers": len(merged),
+        })
+        print(f"  SEAO window {size}m: {len(merged):,} suppliers, {(out / asset).stat().st_size / 1e6:.2f} MB")
+    return windows
 
 
 def build_rena(client: httpx.Client, out: Path, previous: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -345,8 +498,11 @@ def main() -> int:
         print(f"  rbq.zip {rbq['size'] / 1e6:.1f} MB")
 
         print("SEAO...")
-        seao, rebuilt = build_seao(client, out, previous, args.seao_months)
+        seao, rebuilt, parsed = build_seao(client, out, previous, args.seao_months)
         print(f"  {len(seao['months'])} months ({rebuilt} rebuilt)")
+        seao["window_parser"] = WINDOW_PARSER
+        seao["windows"] = build_windows(client, out, previous, seao["months"], parsed)
+        print(f"  {len(seao['windows'])} pre-merged windows")
 
         print("RENA...")
         rena, rena_rebuilt = build_rena(client, out, previous)

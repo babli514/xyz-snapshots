@@ -14,7 +14,9 @@ is missing or stale, the Actor falls back to the live sources automatically.
 
 1. Downloads the RBQ zip and rebuilds `rbq.zip` (always fresh).
 2. Lists the last 36 monthly SEAO files on Données Québec. A month already present in the
-   previous manifest is reused as-is; only new months are downloaded and parsed.
+   previous manifest is reused as-is; only new months are downloaded and parsed. It then
+   builds the pre-merged `seao-window-Nm.json.gz` files (3, 6, 12, 24, 36 months) from the
+   monthly aggregates; a window whose months are unchanged is reused as-is.
 3. Checks the RENA resource's `last_modified`. The RENA index is rebuilt only when the
    source file changed.
 4. Uploads the new assets and `manifest.json` to the rolling `snapshot` release
@@ -29,6 +31,7 @@ No secrets are needed: the workflow uses the automatic `GITHUB_TOKEN`.
 | `manifest.json` | `schema`, `built_at`, and per section (`rbq`, `seao`, `rena`) the asset name, size, SHA-256 and `built_at` |
 | `rbq.zip` | RBQ active-license extract (raw zip from Données Québec) |
 | `seao-YYYYMM.json.gz` | per-month SEAO supplier aggregates keyed by NEQ (`bids`, `contracts_won`, `total_awarded_cad`, `last_award_date`, `buyers`, `recent_contracts`) |
+| `seao-window-Nm.json.gz` | pre-merged, finalized SEAO profiles for the last N months (N = 3, 6, 12, 24, 36), identical to what the Actor builds by merging the monthly assets; listed in `seao.windows` with `months`, `period`, `parser` and checksums |
 | `rena.json.gz` | RENA index keyed by NEQ |
 
 Stable download URLs (no token required):
@@ -37,6 +40,7 @@ Stable download URLs (no token required):
 https://github.com/babli514/xyz-snapshots/releases/latest/download/manifest.json
 https://github.com/babli514/xyz-snapshots/releases/latest/download/rbq.zip
 https://github.com/babli514/xyz-snapshots/releases/latest/download/seao-YYYYMM.json.gz
+https://github.com/babli514/xyz-snapshots/releases/latest/download/seao-window-Nm.json.gz
 https://github.com/babli514/xyz-snapshots/releases/latest/download/rena.json.gz
 ```
 
