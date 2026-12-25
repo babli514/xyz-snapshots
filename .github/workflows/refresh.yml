@@ -1,0 +1,65 @@
+name: Refresh snapshots
+
+on:
+  schedule:
+    # Daily at 06:00 UTC (01:00 or 02:00 in Montreal)
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-snapshots
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install httpx ijson
+
+      - name: Fetch previous manifest
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/manifest.json" \
+            -o previous-manifest.json || true
+          if [ -s previous-manifest.json ] && jq -e . previous-manifest.json >/dev/null 2>&1; then
+            echo "Previous manifest found"
+          else
+            rm -f previous-manifest.json
+            echo "No previous manifest (first run): rebuilding everything"
+          fi
+
+      - name: Build snapshot
+        run: python build_snapshots.py --out dist --previous previous-manifest.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="snapshot"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Latest snapshot" --latest \
+              --notes "Automated snapshot of the RBQ, SEAO and RENA open data (Données Québec, CC BY 4.0)."
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          # releases/latest/download only resolves to a published, non-prerelease release marked latest
+          gh release edit "$TAG" --latest --prerelease=false --draft=false
+
+          # Remove assets that the new manifest no longer references (e.g. a month that left the window)
+          KEEP=$(jq -r '[.rbq.asset, .rena.asset] + [.seao.months[].asset] | .[]' dist/manifest.json | sort -u)
+          gh release view "$TAG" --json assets -q '.assets[].name' | while read -r name; do
+            if ! echo "$KEEP" | grep -qx "$name"; then
+              echo "Removing stale asset: $name"
+              gh release delete-asset "$TAG" "$name" -y
+            fi
+          done
